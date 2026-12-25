@@ -543,7 +543,7 @@ def write_lookup(p: Pro, gen: str, javah: str | None, srcs: list[str], jrt: str)
            "    void* J9GetJXE() { return const_cast<void*>(reinterpret_cast<const void*>(j9Jar)); }", "}"]
     src += [f'#include "{h}"' for h in headers] + decls
     src.append("const FuncTable funcTable[] = {")
-    src.append(",\n".join(f'   {{ "{f}", (unsigned int) {f}}}' for f in fns))
+    src.append(",\n".join(f'   {{ "{f}", (unsigned long) {f}}}' for f in fns))
     src += ["};", "IMPORT_C TFunc jni_lookup(const char* name);",
             "EXPORT_C TFunc jni_lookup(const char* name) {",
             "    return (TFunc)findMethod(name, funcTable, sizeof(funcTable)/sizeof(FuncTable));", "}"]

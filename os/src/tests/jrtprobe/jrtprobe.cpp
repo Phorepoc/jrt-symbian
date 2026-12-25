@@ -23,9 +23,13 @@ static TBool Probe(const TDesC& aDll, const char* aFn)
     TPtrC8 name(reinterpret_cast<const TUint8*>(aFn));
     TBuf<160> n;
     n.Copy(name.Left(160));
-    RDebug::Print(_L("[jrtprobe] %S: Load=0 jni_lookup=0x%08x %S=0x%08x (unknown name -> 0x%08x)"),
-                  &aDll, (TUint)lookup, &n, (TUint)fn, (TUint)none);
-    TBool ok = lookup && fn && !none;
+    // unsigned long is as wide as a pointer on every architecture. The function lies in the same library as jni_lookup: an address
+    // cut to 32 bits on the way through the table is far away from it.
+    const TUint64 l = (unsigned long)lookup, f = (unsigned long)fn;
+    const TBool near = (f > l ? f - l : l - f) < 0x4000000u;
+    RDebug::Print(_L("[jrtprobe] %S: Load=0 jni_lookup=0x%x%08x %S=0x%x%08x near %d (unknown name -> 0x%08x)"),
+                  &aDll, (TUint)(l >> 32), (TUint)l, &n, (TUint)(f >> 32), (TUint)f, near, (TUint)(unsigned long)none);
+    TBool ok = lookup && fn && near && !none;
     lib.Close();
     return ok;
     }
