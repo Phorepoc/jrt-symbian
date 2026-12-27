@@ -15,13 +15,17 @@ This repository does not keep a copy of JRT. The recipes fetch the exact commit 
 |---|---|
 | `jrt.lock` | the pins: JRT (commit of the Phorepoc fork of `oss.FCL.sf.app.JRT`) and `jni.h` (SHA-256) |
 | `recipes/prepare.sh` | run by the pdk before the components: `fetch.sh` + `generate.sh` (in the toolchain container) |
+| `patches/` | the changes to JRT's own sources, applied by `recipes/fetch.sh` |
 | `recipes/fetch.sh` | JRT at its commit into `$PHOREPOC_BUILD/jrt/oss.FCL.sf.app.JRT`, `jni.h` into `$PHOREPOC_BUILD/jrt/epoc32/include` |
 | `recipes/generate.sh` | the header exports (`jrt_exports.py`) and an `.mmp` per component (`jrt_pro2mmp.py`) |
 | `recipes/jrt_exports.py` | what `sbs` did with each `exports.inf` |
 | `recipes/jrt_pro2mmp.py` | a small qmake stand-in: `.pro` -> `.mmp`, the JNI table (`lookup.cpp`), the javah headers from the sources |
 | `recipes/jars.sh`, `recipes/build_jars.py` | **temporary**: the classes as one jar per DLL, compiled with a host JDK against `recipes/java/j9api` (compile-only stand-ins for the original VM's API) |
 | `registry/components_jrt.py` | the components (and their jars, into `Z:esource\java\jvm\lib\jrt`), merged into core's registry |
-| `os/src/tests/jrtprobe` | a load probe: `RLibrary::Load` + `jni_lookup` of `javautils.dll` and `eswt.dll` (`SSM_TEST=jrtprobe`) |
+| `os/src/tests/jrtprobe` | a load probe: `RLibrary::Load` + `jni_lookup` of `javautils.dll`, `eswt.dll` and `javasecurity.dll` (`SSM_TEST=jrtprobe`) |
+
+`os/src/tests/hostmidpsig/run.sh` checks the test of a signed MIDlet suite and the Base64 helpers on the host, against
+certificates it makes: good, expired, unknown root, wrong signature, unknown critical extension and others.
 
 ## Build
 
@@ -33,8 +37,12 @@ components with the rest of the image. By hand, in the toolchain container:
 
 ## What the build changes, and why
 
-JRT itself is compiled unmodified. The build differs from Nokia's in these places only:
+JRT is compiled as it was released, with the changes in `patches/`. The build differs from Nokia's in these places only:
 
+- `patches/0001-openssl3.patch`: the check of a signed MIDlet suite uses OpenSSL 3.5 (the static library of the `tls`
+  layer, which a board lists before this repository) in place of OpenSSL 0.9.8, and the Base64 helpers need no library.
+  The patch also corrects three faults of that code: a certificate's first extension was never looked at, the serial
+  number shown was a memory address, and certificates were freed with the wrong function.
 - qmake is replaced by `jrt_pro2mmp.py`; the Qt-era defines are dropped from the generated `build_defines.*`
   (this tree is the Avkon one), and `RD_JAVA_STDCPPV5` too: the image's C++ library is Open C++ with STLport.
 - `jxe.c` (the original VM's romized classes, made by a closed tool) is empty: the classes come as jars.

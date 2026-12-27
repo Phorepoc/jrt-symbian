@@ -4,7 +4,7 @@
 
 # recipes/fetch.sh -- fetch what jrt.lock pins into $PHOREPOC_BUILD/jrt: the JRT tree at its commit (src/, shallow, by
 # sha) and jni.h (epoc32/include/jni.h, checked by SHA-256). Safe to re-run: a tree already at its commit is reset to it
-# (the generated files in it are made again by prepare.sh).
+# (the generated files in it are made again by prepare.sh). patches/*.patch are applied to it.
 set -eu
 : "${PHOREPOC_BUILD:?}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,6 +25,7 @@ if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$commit" ]; then
 fi
 git -C "$src" checkout -q --force "$commit"
 git -C "$src" clean -q -fdx
+for p in "$HERE"/patches/*.patch; do git -C "$src" apply --whitespace=nowarn "$p"; done
 
 IFS="$(printf '\t')" read -r url sum <<EOF
 $(pin jni.h)

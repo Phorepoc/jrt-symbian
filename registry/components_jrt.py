@@ -64,6 +64,19 @@ for _c in COMPONENTS.values():
     # last, as core does for its own components (components.API_REF_LAST)
     _c["x32_flags"] = ["-idirafter", os.path.join(SYMBIAN, "symbian-2010/oss.API_REF.Public_API/epoc32/include")]
 
+# javasecurity checks the signatures of MIDlet suites with OpenSSL 3.5 (patches/0001-openssl3.patch): the tls layer's headers
+# and static library (its recipes/build_openssl.sh), so a board lists tls before this repository. Open C's libcrypto.dll
+# (OpenSSL 0.9.8, named by the generated .mmp) is not imported any more
+_ARCH = os.environ.get("PHOREPOC_ARCH", "")
+_LP64 = _ARCH if _ARCH in ("arm64", "x64") else ""
+COMPONENTS["javasecurity"].update(
+    allow_wsd=True, arm_incs_first=True,
+    ldflags=["-Wl,--exclude-libs,libcrypto.a", "-Wl,--gc-sections"],   # (64-bit: OpenSSL's names are not exports of this DLL)
+    incs_first=[os.path.join(BUILD, "thirdparty/include/openssl3" + ("-" + _LP64 if _LP64 else "")),
+                "toolchain/shims/stlport_board"],   # (what every STL user without incs_first gets by itself, with symcpp.h)
+    x32_flags=COMPONENTS["javasecurity"]["x32_flags"] + ["-include", "symcpp.h"], arm_flags=["-include", "symcpp.h"],
+    arm_archives=["thirdparty/arm/lib/libcrypto.a"], x32_archives=[f"thirdparty/{_LP64 or 'x86'}/lib/libcrypto.a"])
+
 # eswtdirectcontent includes the Avkon-era MMAPI's direct-content interfaces
 COMPONENTS["eswtdirectcontent"]["x32_flags"] = COMPONENTS["eswtdirectcontent"]["x32_flags"] + [
     "-I", os.path.join(JRT, "javauis/mmapi_akn/baseline/inc")]
@@ -74,7 +87,7 @@ JARS = os.path.join(BUILD, "jrt/jars")
 for _k, _c in COMPONENTS.items():
     for _jar in [_k] + (["jrt-misc"] if _k == "javautils" else []):
         if os.path.isfile(os.path.join(JARS, _jar + ".jar")):
-            _c.setdefault("rom_data", []).append(f"resource\java\jvm\lib\jrt\{_jar}.jar=.jrt/jars/{_jar}.jar")
+            _c.setdefault("rom_data", []).append(rf"resource\java\jvm\lib\jrt\{_jar}.jar=.jrt/jars/{_jar}.jar")
 
 # the load probe (a ROM built with SSM_TEST=jrtprobe starts it): RLibrary::Load + jni_lookup of javautils.dll and eswt.dll
 COMPONENTS["jrtprobe"] = dict(mmp=os.path.join(OS_ROOT, "src/tests/jrtprobe/jrtprobe.mmp"), test=True)

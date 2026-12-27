@@ -39,6 +39,7 @@ TInt E32Main()
     RDebug::Print(_L("[jrtprobe] start"));
     TBool ok = Probe(_L("javautils.dll"), "Java_com_nokia_mj_impl_properties_common_FreeMemory__1getFreeMemory");
     ok = Probe(_L("eswt.dll"), "Java_org_eclipse_ercp_swt_expanded_internal_OS_Browser_1Back") && ok;
+    ok = Probe(_L("javasecurity.dll"), "Java_com_nokia_mj_impl_security_utils_TelUtils__1getNetworkCodes") && ok;
     RDebug::Print(ok ? _L("[jrtprobe] PASS") : _L("[jrtprobe] FAIL"));
     return 0;
     }

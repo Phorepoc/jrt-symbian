@@ -1,0 +1,472 @@
+diff --git a/javacommons/security/src.s60/fileutils.cpp b/javacommons/security/src.s60/fileutils.cpp
+index 43b6f42..549f54c 100644
+--- a/javacommons/security/src.s60/fileutils.cpp
++++ b/javacommons/security/src.s60/fileutils.cpp
+@@ -19,6 +19,7 @@
+ #include "fileutils.h"
+ #include "securityutils.h"
+ #include <f32file.h>
++#include <openssl/evp.h>
+ #include <openssl/sha.h>
+ #include "javajniutils.h"
+ #include "com_nokia_mj_impl_security_midp_authentication_AuthenticationModule.h"
+@@ -108,8 +109,8 @@ char * FileUtils::computeDigest(const char* aFileName, bool drmContent)
+                 else
+                 {
+                     // do the hash calculation in chunks
+-                    SHA_CTX c;
+-                    SHA1_Init(&c);
++                    EVP_MD_CTX * c = EVP_MD_CTX_new();
++                    EVP_DigestInit_ex(c, EVP_sha1(), NULL);
+                     TRAPD(err, buf = HBufC8::NewL(SHA_1_HASH_CHUNK_LEN););
+                     if (err == KErrNone)
+                     {
+@@ -125,7 +126,7 @@ char * FileUtils::computeDigest(const char* aFileName, bool drmContent)
+                         while (err == KErrNone
+                                 && ptr.Length() > 0)
+                         {
+-                            SHA1_Update(&c, (const unsigned char *)buf->Ptr(), ptr.Length());
++                            EVP_DigestUpdate(c, buf->Ptr(), ptr.Length());
+                             if (drmContent)
+                             {
+                                 cafData->Read(ptr, SHA_1_HASH_CHUNK_LEN);
+@@ -141,9 +142,10 @@ char * FileUtils::computeDigest(const char* aFileName, bool drmContent)
+                         {
+                             // put it all together
+                             computed_digest = new unsigned char[SHA_1_DIGEST_LEN];
+-                            SHA1_Final(computed_digest, &c);
++                            EVP_DigestFinal_ex(c, computed_digest, NULL);
+                         }
+                     }
++                    EVP_MD_CTX_free(c);
+                 }
+ 
+                 // format it as hex
+diff --git a/javacommons/security/src/midpauthenticationmoduleimpl.cpp b/javacommons/security/src/midpauthenticationmoduleimpl.cpp
+index 27eae60..bd18b70 100644
+--- a/javacommons/security/src/midpauthenticationmoduleimpl.cpp
++++ b/javacommons/security/src/midpauthenticationmoduleimpl.cpp
+@@ -277,8 +277,8 @@ JNIEXPORT jobject JNICALL Java_com_nokia_mj_impl_security_midp_authentication_Au
+     if (x509_cert != NULL)
+     {
+         CERT_DETAILS * details = new CERT_DETAILS();
+-        SecurityUtils::getCertDetails(*x509_cert, details, false /* don't parse domain info */);
+-        delete x509_cert;
++        SecurityUtils::getCertDetails(x509_cert, details, false /* don't parse domain info */);
++        X509_free(x509_cert);
+         x509_cert = NULL;
+         jobject cert_details = SecurityUtils::getJNICertDetails(env, *details);
+         delete[] details->issuer;
+@@ -314,8 +314,8 @@ JNIEXPORT jobject JNICALL Java_com_nokia_mj_impl_security_midp_authentication_Au
+     if (root != NULL)
+     {
+         CERT_DETAILS * details = new CERT_DETAILS();
+-        SecurityUtils::getCertDetails(*root, details, false /* don't parse domain info */);
+-        delete root;
++        SecurityUtils::getCertDetails(root, details, false /* don't parse domain info */);
++        X509_free(root);
+         root = NULL;
+         jobject root_details = SecurityUtils::getJNICertDetails(env, *details);
+         delete[] details->issuer;
+@@ -400,13 +400,9 @@ int verifyCertChain(char **cert_chain, int no_certs,
+     X509_STORE *x509_store = NULL;
+     STACK_OF(X509) *validated_certs_st = sk_X509_new_null();
+     STACK_OF(X509) *roots_certs_st = sk_X509_new_null();
+-    RSA * rsakey = NULL;
+     unsigned char * plainSig = NULL;
+     int ret_code = KCertAndSignatureOk;
+ 
+-    // Calling OpenSSL_add_all_algorithms() links in all algorithms: as a result a statically linked executable can be quite large. Pick up the supported algorithms only
+-    OpenSSL_add_all_algorithms();
+-
+     // get the end entity certificate
+     end_entity_cert = SecurityUtils::readCert(cert_chain[0], strlen(cert_chain[0]), PEM);
+ 
+@@ -436,6 +432,10 @@ int verifyCertChain(char **cert_chain, int no_certs,
+         for (int i=0; i<CAs.size(); i++)
+         {
+             X509 *x = SecurityUtils::readCert((char *)CAs[i].c_str(), CAs[i].size(), DER);
++            if (!x)
++            {
++                continue;   // not a certificate: it can vouch for nothing
++            }
+             sk_X509_push(roots_certs_st,x);
+             X509_STORE_add_cert(x509_store, x);
+         }
+@@ -498,7 +498,9 @@ int verifyCertChain(char **cert_chain, int no_certs,
+         }
+ 
+         // compute the root hash value if requested
+-        sprintf(root_hash,"%08lX",X509_issuer_name_hash(x509_ctx->current_issuer));
++        // (the MD5 form of the hash: the stored roots are named by it)
++        STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(x509_ctx);
++        sprintf(root_hash,"%08lX",X509_issuer_name_hash_old(sk_X509_value(chain, sk_X509_num(chain) - 1)));
+         // add the '\0'
+         root_hash[MD5_DIGEST_LEN] = '\0';
+ 
+@@ -506,11 +508,23 @@ int verifyCertChain(char **cert_chain, int no_certs,
+         // 2. decode the provided signature using the signing cert's public key
+         // 3. parse the digest/decrypted signature
+         EVP_PKEY *pkey = X509_get_pubkey(end_entity_cert);
+-        rsakey = EVP_PKEY_get1_RSA(pkey);
++        size_t digest_len = 0;
++        if (pkey != NULL && EVP_PKEY_get_base_id(pkey) == EVP_PKEY_RSA)
++        {
++            EVP_PKEY_CTX *pkey_ctx = EVP_PKEY_CTX_new(pkey, NULL);
++            digest_len = EVP_PKEY_get_size(pkey);
++            plainSig = new unsigned char[digest_len];
++            if (pkey_ctx == NULL
++                    || EVP_PKEY_verify_recover_init(pkey_ctx) != 1
++                    || EVP_PKEY_CTX_set_rsa_padding(pkey_ctx, RSA_PKCS1_PADDING) != 1
++                    || EVP_PKEY_verify_recover(pkey_ctx, plainSig, &digest_len, sig, sig_len) != 1)
++            {
++                digest_len = 0;
++            }
++            EVP_PKEY_CTX_free(pkey_ctx);
++        }
+         EVP_PKEY_free(pkey);
+-        plainSig = new unsigned char[RSA_size(rsakey) * 2];
+-        int digest_len = RSA_public_decrypt(sig_len, sig, plainSig, rsakey, RSA_PKCS1_PADDING);
+-        if (digest_len != (sizeof(SHA_1_ALG_FOOTPRINT) + SHA_1_DIGEST_LEN))
++        if (digest_len != sizeof(SHA_1_ALG_FOOTPRINT) + SHA_1_DIGEST_LEN)
+         {
+             ret_code = KSignatureVerificationFailure;
+             break;
+@@ -538,10 +552,8 @@ int verifyCertChain(char **cert_chain, int no_certs,
+     }
+ 
+     // cleanup
+-    RSA_free(rsakey);
+     delete[] plainSig;
+     plainSig = NULL;
+-    EVP_cleanup();
+     if (NULL != x509_ctx)
+     {
+         X509_STORE_CTX_free(x509_ctx);
+@@ -565,7 +577,7 @@ int verifyCertChain(char **cert_chain, int no_certs,
+     // if things are ok, save the cert_details
+     if (end_entity_cert != NULL && ret_code == KCertAndSignatureOk)
+     {
+-        SecurityUtils::getCertDetails(*end_entity_cert, details, true /* parse domain info */);
++        SecurityUtils::getCertDetails(end_entity_cert, details, true /* parse domain info */);
+     }
+     X509_free(end_entity_cert);
+ 
+diff --git a/javacommons/security/src/utils/securityutils.cpp b/javacommons/security/src/utils/securityutils.cpp
+index 1740969..f4b056a 100644
+--- a/javacommons/security/src/utils/securityutils.cpp
++++ b/javacommons/security/src/utils/securityutils.cpp
+@@ -58,7 +58,7 @@ bool SecurityUtils::areAllCriticalExtsKnown(X509 *cert)
+     char EXT_OID[80];
+     X509_EXTENSION *ext;
+     int extCount = X509_get_ext_count(cert);
+-    for (int i = 1; i<= extCount; i++)
++    for (int i = 0; i < extCount; i++)
+     {
+         ext = X509_get_ext(cert, i);
+         if (X509_EXTENSION_get_critical(ext)
+@@ -80,7 +80,10 @@ bool SecurityUtils::areAllCriticalExtsKnown(X509 *cert)
+             telUtils->getImei(imei);
+             delete telUtils;
+             telUtils = NULL;
+-            return checkIMEI(ext, imei.c_str());
++            if (!checkIMEI(ext, imei.c_str()))
++            {
++                return false;
++            }
+         }
+     }
+     return true;
+@@ -191,18 +194,19 @@ char * SecurityUtils::computeDigest1(const char* jarFileName)
+     else
+     {
+         // do the hash calculation in chunks
+-        SHA_CTX c;
+-        SHA1_Init(&c);
++        EVP_MD_CTX * c = EVP_MD_CTX_new();
++        EVP_DigestInit_ex(c, EVP_sha1(), NULL);
+         buf = new unsigned char[SHA_1_HASH_CHUNK_LEN];
+         while ((len = fread(buf, sizeof(unsigned char), SHA_1_HASH_CHUNK_LEN, jarFile)) > 0
+                 && !feof(jarFile) && !ferror(jarFile))
+         {
+-            SHA1_Update(&c, buf, len);
++            EVP_DigestUpdate(c, buf, len);
+             len = 0;
+         }
+         if (ferror(jarFile))
+         {
+             // stop right here
++            EVP_MD_CTX_free(c);
+             delete[] buf;
+             buf = NULL;
+             delete[] computed_digest;
+@@ -215,9 +219,10 @@ char * SecurityUtils::computeDigest1(const char* jarFileName)
+         if (len > 0)
+         {
+             // write the leftovers
+-            SHA1_Update(&c, buf, len);
++            EVP_DigestUpdate(c, buf, len);
+         }
+-        SHA1_Final(computed_digest, &c);
++        EVP_DigestFinal_ex(c, computed_digest, NULL);
++        EVP_MD_CTX_free(c);
+         delete[] buf;
+         buf = NULL;
+     }
+@@ -283,11 +288,11 @@ jobject SecurityUtils::getJNICertDetails(JNIEnv * env, const CERT_DETAILS detail
+     return cert_details;
+ }
+ 
+-void SecurityUtils::getCertDetails(X509 cert, CERT_DETAILS* details, bool parse_domain_info)
++void SecurityUtils::getCertDetails(X509 * cert, CERT_DETAILS* details, bool parse_domain_info)
+ {
+-    X509_NAME * subject_name = X509_get_subject_name(&cert);
++    X509_NAME * subject_name = X509_get_subject_name(cert);
+     details->issuer = new char[512];
+-    X509_NAME_oneline(X509_get_issuer_name(&cert),details->issuer,512);
++    X509_NAME_oneline(X509_get_issuer_name(cert),details->issuer,512);
+     details->subject = new char[512];
+     X509_NAME_oneline(subject_name,details->subject,512);
+     details->organization = new char[512];
+@@ -296,38 +301,34 @@ void SecurityUtils::getCertDetails(X509 cert, CERT_DETAILS* details, bool parse_
+     {
+         details->organization[0] = '\0';
+     }
+-    ASN1_GENERALIZEDTIME * gTimeBefore = ASN1_TIME_to_generalizedtime(X509_get_notBefore(&cert), NULL);
++    ASN1_GENERALIZEDTIME * gTimeBefore = ASN1_TIME_to_generalizedtime(X509_get0_notBefore(cert), NULL);
+     details->notBefore = new char[15];
+-    strncpy(details->notBefore,(const char*)gTimeBefore->data, 14 /* the format is YYYYMMDDHHMMSSZ and we leave the Z out */);
++    strncpy(details->notBefore, gTimeBefore ? (const char*)ASN1_STRING_get0_data(gTimeBefore) : "", 14 /* the format is YYYYMMDDHHMMSSZ and we leave the Z out */);
+     details->notBefore[14] = '\0';
+     ASN1_TIME_free(gTimeBefore);
+-    ASN1_GENERALIZEDTIME * gTimeAfter = ASN1_TIME_to_generalizedtime(X509_get_notAfter(&cert), NULL);
++    ASN1_GENERALIZEDTIME * gTimeAfter = ASN1_TIME_to_generalizedtime(X509_get0_notAfter(cert), NULL);
+     details->notAfter = new char[15];
+-    strncpy(details->notAfter,(const char*)gTimeAfter->data, 14 /* the format is YYMMDDHHMMSSZ and we and we leave the Z out */);
++    strncpy(details->notAfter, gTimeAfter ? (const char*)ASN1_STRING_get0_data(gTimeAfter) : "", 14 /* the format is YYMMDDHHMMSSZ and we and we leave the Z out */);
+     details->notAfter[14] = '\0';
+     ASN1_TIME_free(gTimeAfter);
+     // serial number
+-    ASN1_INTEGER* serial_number = X509_get_serialNumber(&cert);
+-    details->serial_number = new char[10];
+-    unsigned char * int_serial_number = new unsigned char[20];
+-    unsigned char * tmp_serial_number = int_serial_number;
+-    int len = i2c_ASN1_INTEGER(serial_number, &tmp_serial_number);
+-    if (len > 0)
++    const ASN1_INTEGER* serial_number = X509_get0_serialNumber(cert);
++    const unsigned char * serial_data = ASN1_STRING_get0_data(serial_number);
++    int len = ASN1_STRING_length(serial_number);
++    details->serial_number = new char[2*len + 1];
++    details->serial_number[0] = '\0';
++    // format it as hex
++    for (int i=0; i<len; i++)
+     {
+-        // format it as hex
+-        sprintf(details->serial_number,"%08lX",int_serial_number);
+-        details->serial_number[8] = '\0';
++        sprintf(details->serial_number + 2*i, "%02X", serial_data[i]);
+     }
+-    delete[] int_serial_number;
+-    int_serial_number = NULL;
+-    tmp_serial_number = NULL;
+     // fingerprint
+-    const EVP_MD * SHA1=EVP_sha1();
+-    unsigned int n;
++    unsigned int n = 0;
++    details->fingerprint = new char[2*SHA_1_DIGEST_LEN + 1];
++    details->fingerprint[0] = '\0';
+     unsigned char * digest = new unsigned char[SHA_1_DIGEST_LEN];
+-    if (X509_digest(&cert,SHA1,digest,&n))
++    if (X509_digest(cert,EVP_sha1(),digest,&n))
+     {
+-        details->fingerprint = new char[50];
+         char * tmp_fingerprint = NULL;
+         tmp_fingerprint = details->fingerprint;
+         // format it as hex
+@@ -347,7 +348,7 @@ void SecurityUtils::getCertDetails(X509 cert, CERT_DETAILS* details, bool parse_
+     if (parse_domain_info)
+     {
+         ASN1_OBJECT *imei_list_ext_obj = OBJ_txt2obj(DEVCERT_IMEI_LIST_OID, 1);
+-        if (X509_get_ext_by_OBJ(&cert, imei_list_ext_obj, -1) != -1)
++        if (X509_get_ext_by_OBJ(cert, imei_list_ext_obj, -1) != -1)
+         {
+             details->domain_category = DEVCERT_UNKNOWN_DOMAIN;
+         }
+@@ -355,7 +356,7 @@ void SecurityUtils::getCertDetails(X509 cert, CERT_DETAILS* details, bool parse_
+         STACK_OF(POLICYINFO) *policiesInfo;
+         POLICYINFO *policyInfo;
+         char POLICY_OID[80];
+-        if ((policiesInfo = (STACK_OF(POLICYINFO)*)X509_get_ext_d2i(&cert, NID_certificate_policies, NULL, NULL)) != NULL)
++        if ((policiesInfo = (STACK_OF(POLICYINFO)*)X509_get_ext_d2i(cert, NID_certificate_policies, NULL, NULL)) != NULL)
+         {
+             for (int i=0; i<sk_POLICYINFO_num(policiesInfo); i++)
+             {
+@@ -535,21 +536,21 @@ void SecurityUtils::throw_exception(JNIEnv* env, const char * name)
+ //       utf8string_tag = 0x0C
+ //       imei_length = hexavalue of length of imei represented on 1 byte (0x0F)
+ //       imei_hexavalue = array of UTF-8 representation of each of the IMEI digit
+-bool SecurityUtils::checkIMEI(const X509_EXTENSION * ext, const char * IMEI)
++bool SecurityUtils::checkIMEI(X509_EXTENSION * ext, const char * IMEI)
+ {
+     int SEQUENCE_TAG = 0x30;
+     int LENGTH_TAG = 0x82;
+     int UTF8STRING_TAG = 0x0C;
+     int IMEI_LENGTH = 0x0F;
+-    if (ext == NULL
+-            || ext->value == NULL
+-            || ext->value->data == NULL
+-            || ext->value->length <= 4 /* at least sequence_tag length_tag totam_imei_length */)
++    const ASN1_OCTET_STRING * value = ext != NULL ? X509_EXTENSION_get_data(ext) : NULL;
++    if (value == NULL
++            || ASN1_STRING_get0_data(value) == NULL
++            || ASN1_STRING_length(value) <= 4 /* at least sequence_tag length_tag totam_imei_length */)
+     {
+         return false;
+     }
+-    unsigned char *imei_list = ext->value->data;
+-    int len = ext->value->length;
++    const unsigned char *imei_list = ASN1_STRING_get0_data(value);
++    int len = ASN1_STRING_length(value);
+     if (imei_list[0] == SEQUENCE_TAG
+             && imei_list[1] == LENGTH_TAG)
+     {
+diff --git a/javacommons/security/src/utils/securityutils.h b/javacommons/security/src/utils/securityutils.h
+index 568c1a3..4b424aa 100644
+--- a/javacommons/security/src/utils/securityutils.h
++++ b/javacommons/security/src/utils/securityutils.h
+@@ -114,14 +114,14 @@ public:
+     static bool areAllCriticalExtsKnown(X509 *);
+     static X509 * readCert(const char *, int len, int type);
+     static char * encodePEM(const char *, int);
+-    static void getCertDetails(X509, CERT_DETAILS *, bool);
++    static void getCertDetails(X509 *, CERT_DETAILS *, bool);
+     static char * computeDigest(const char*);
+     static void throw_exception(JNIEnv*, const char *);
+     static void getAuthInfo(JNIEnv*, jobjectArray, int, AUTH_INFO *);
+     static jobject getJNICertDetails(JNIEnv *, const CERT_DETAILS);
+     static jobjectArray getJNIAuthCredentials(JNIEnv *, std::vector<AUTH_CREDENTIALS*>);
+ private:
+-    static bool checkIMEI(const X509_EXTENSION *, const char *);
++    static bool checkIMEI(X509_EXTENSION *, const char *);
+     static char * computeDigest1(const char*);
+ };
+ 
+diff --git a/javacommons/utils/src/javacommonutils.cpp b/javacommons/utils/src/javacommonutils.cpp
+index 8bf4f82..414f5f7 100644
+--- a/javacommons/utils/src/javacommonutils.cpp
++++ b/javacommons/utils/src/javacommonutils.cpp
+@@ -22,10 +22,6 @@
+ 
+ #include <string.h>
+ 
+-#include <openssl/bio.h>
+-#include <openssl/evp.h>
+-#include <openssl/buffer.h>
+-
+ #include "logger.h"
+ #include "javacommonutils.h"
+ #include "exceptionbase.h"
+@@ -255,50 +251,69 @@ OS_EXPORT void JavaCommonUtils::trimWstring(std::wstring& aStr,
+ 
+ OS_EXPORT std::string JavaCommonUtils::base64encode(const std::string& aData)
+ {
+-    BIO* b64  = BIO_new(BIO_f_base64());
+-    if (NULL == b64)
++    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    std::string result;
++    result.reserve((aData.length() + 2) / 3 * 4);
++    for (size_t i = 0; i < aData.length(); i += 3)
+     {
+-        return "";
++        size_t left = aData.length() - i;
++        unsigned long bits = (unsigned long)(unsigned char)aData[i] << 16;
++        if (left > 1) bits |= (unsigned long)(unsigned char)aData[i + 1] << 8;
++        if (left > 2) bits |= (unsigned char)aData[i + 2];
++        result += alphabet[(bits >> 18) & 63];
++        result += alphabet[(bits >> 12) & 63];
++        result += left > 1 ? alphabet[(bits >> 6) & 63] : '=';
++        result += left > 2 ? alphabet[bits & 63] : '=';
+     }
+-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
+-    BIO* bmem = BIO_new(BIO_s_mem());
+-
+-    b64 = BIO_push(b64, bmem);
+-    BIO_write(b64, aData.c_str(), aData.length());
+-    BIO_flush(b64);
+-
+-    BUF_MEM* bptr;
+-    BIO_get_mem_ptr(b64, &bptr);
+-
+-    std::string result;
+-    result.insert(0, bptr->data, bptr->length);
+-    BIO_free_all(b64);
+-
+     return result;
+ }
+ 
+ OS_EXPORT std::string JavaCommonUtils::base64decode(const std::string& aData)
+ {
+-    BIO* b64  = BIO_new(BIO_f_base64());
+-    if (NULL == b64)
++    // white space is skipped; anything else outside the alphabet makes the text invalid: the result is empty
++    std::string result;
++    unsigned long bits = 0;
++    int count = 0;   // of the characters in `bits`
++    int pad = 0;
++    for (size_t i = 0; i < aData.length(); i++)
++    {
++        char c = aData[i];
++        int value;
++        if (c >= 'A' && c <= 'Z') value = c - 'A';
++        else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
++        else if (c >= '0' && c <= '9') value = c - '0' + 52;
++        else if (c == '+') value = 62;
++        else if (c == '/') value = 63;
++        else if (c == '=') { pad++; continue; }
++        else if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
++        else return "";
++        if (pad > 0)
++        {
++            return "";
++        }
++        bits = (bits << 6) | value;
++        if (++count == 4)
++        {
++            result += (char)((bits >> 16) & 0xFF);
++            result += (char)((bits >> 8) & 0xFF);
++            result += (char)(bits & 0xFF);
++            bits = 0;
++            count = 0;
++        }
++    }
++    if (count == 0 && pad == 0)
++    {
++        return result;
++    }
++    if (count + pad != 4 || pad > 2)
+     {
+         return "";
+     }
+-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
+-    BIO* bmem = BIO_new_mem_buf(
+-                    const_cast<char*>(aData.c_str()), aData.length());
+-
+-    bmem = BIO_push(b64, bmem);
+-
+-    char* buf = new char[aData.length()];
+-    int olen = BIO_read(bmem, buf, aData.length());
+-
+-    std::string result;
+-    result.insert(0, buf, olen);
+-
+-    BIO_free_all(bmem);
+-    delete[] buf;
+-
++    result += (char)((bits >> (count == 3 ? 10 : 4)) & 0xFF);
++    if (count == 3)
++    {
++        result += (char)((bits >> 2) & 0xFF);
++    }
+     return result;
+ }
+ 
